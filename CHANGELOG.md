@@ -1,5 +1,7 @@
 ## master / unreleased
 
+* [BUGFIX] Keep clients with an open poll in /clients and stop polls whose connection was closed #10 #177
+
 ## 0.2.0 / 2024-03-28
 
 * [FEATURE] Implement flags to control retry delays #83

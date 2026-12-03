@@ -53,6 +53,9 @@ type Coordinator struct {
 	responses map[string]chan *http.Response
 	// Clients we know about and when they last contacted us.
 	known map[string]time.Time
+	// Number of polls currently held open per client. A client with an
+	// open poll is connected, however long ago it last got a scrape.
+	pollers map[string]int
 
 	logger *slog.Logger
 }
@@ -63,6 +66,7 @@ func NewCoordinator(logger *slog.Logger) (*Coordinator, error) {
 		waiting:   map[string]chan *http.Request{},
 		responses: map[string]chan *http.Response{},
 		known:     map[string]time.Time{},
+		pollers:   map[string]int{},
 		logger:    logger,
 	}
 
@@ -130,12 +134,14 @@ func (c *Coordinator) DoScrape(ctx context.Context, r *http.Request) (*http.Resp
 	}
 }
 
-// WaitForScrapeInstruction registers a client waiting for a scrape result
-func (c *Coordinator) WaitForScrapeInstruction(fqdn string) (*http.Request, error) {
+// WaitForScrapeInstruction registers a client waiting for a scrape result.
+// The client counts as known for as long as the poll is open, and the poll
+// is abandoned when ctx is done, for example because the client went away.
+func (c *Coordinator) WaitForScrapeInstruction(ctx context.Context, fqdn string) (*http.Request, error) {
 	c.logger.Info("WaitForScrapeInstruction", "fqdn", fqdn)
 
-	c.addKnownClient(fqdn)
-	// TODO: What if the client times out?
+	c.startPoll(fqdn)
+	defer c.endPoll(fqdn)
 	ch := c.getRequestChannel(fqdn)
 
 	// exhaust existing poll request (eg. timeouted queues)
@@ -147,7 +153,12 @@ func (c *Coordinator) WaitForScrapeInstruction(fqdn string) (*http.Request, erro
 	}
 
 	for {
-		request := <-ch
+		var request *http.Request
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("poll ended: %w", ctx.Err())
+		case request = <-ch:
+		}
 		if request == nil {
 			return nil, fmt.Errorf("request is expired")
 		}
@@ -179,12 +190,28 @@ func (c *Coordinator) ScrapeResult(r *http.Response) error {
 	}
 }
 
-func (c *Coordinator) addKnownClient(fqdn string) {
+// startPoll records that fqdn has a poll open.
+func (c *Coordinator) startPoll(fqdn string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.pollers[fqdn]++
 	c.known[fqdn] = time.Now()
 	knownClients.Set(float64(len(c.known)))
+}
+
+// endPoll records that a poll of fqdn has ended. The registration timeout
+// counts from this moment.
+func (c *Coordinator) endPoll(fqdn string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.pollers[fqdn] <= 1 {
+		delete(c.pollers, fqdn)
+	} else {
+		c.pollers[fqdn]--
+	}
+	c.known[fqdn] = time.Now()
 }
 
 // KnownClients returns a list of alive clients
@@ -195,7 +222,7 @@ func (c *Coordinator) KnownClients() []string {
 	limit := time.Now().Add(-*registrationTimeout)
 	known := make([]string, 0, len(c.known))
 	for k, t := range c.known {
-		if limit.Before(t) {
+		if c.pollers[k] > 0 || limit.Before(t) {
 			known = append(known, k)
 		}
 	}
@@ -205,19 +232,23 @@ func (c *Coordinator) KnownClients() []string {
 // Garbagee collect old clients.
 func (c *Coordinator) gc() {
 	for range time.Tick(1 * time.Minute) {
-		func() {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			limit := time.Now().Add(-*registrationTimeout)
-			deleted := 0
-			for k, ts := range c.known {
-				if ts.Before(limit) {
-					delete(c.known, k)
-					deleted++
-				}
-			}
-			c.logger.Info("GC of clients completed", "deleted", deleted, "remaining", len(c.known))
-			knownClients.Set(float64(len(c.known)))
-		}()
+		c.collect()
 	}
+}
+
+// collect forgets clients that have no open poll and have not been seen
+// within the registration timeout.
+func (c *Coordinator) collect() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	limit := time.Now().Add(-*registrationTimeout)
+	deleted := 0
+	for k, ts := range c.known {
+		if c.pollers[k] == 0 && ts.Before(limit) {
+			delete(c.known, k)
+			deleted++
+		}
+	}
+	c.logger.Info("GC of clients completed", "deleted", deleted, "remaining", len(c.known))
+	knownClients.Set(float64(len(c.known)))
 }
