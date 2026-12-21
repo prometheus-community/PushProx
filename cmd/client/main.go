@@ -172,8 +172,14 @@ func (c *Coordinator) doPush(resp *http.Response, origRequest *http.Request, cli
 		ContentLength: int64(buf.Len()),
 	}
 	request = request.WithContext(origRequest.Context())
-	if _, err = client.Do(request); err != nil {
+	pushResp, err := client.Do(request)
+	if err != nil {
 		return err
+	}
+	defer pushResp.Body.Close()
+	if pushResp.StatusCode < 200 || pushResp.StatusCode > 299 {
+		body, _ := io.ReadAll(io.LimitReader(pushResp.Body, 1024))
+		return fmt.Errorf("proxy returned %s: %s", pushResp.Status, strings.TrimSpace(string(body)))
 	}
 	return nil
 }
