@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/common/promslog"
@@ -62,5 +63,31 @@ func TestLoop(t *testing.T) {
 	defer ts.Close()
 	if err := c.doPoll(ts.Client()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDoPushProxyError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "Error pushing: context deadline exceeded", http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+	c := Coordinator{logger: promslog.NewNopLogger()}
+	*proxyURL = ts.URL
+
+	req, err := http.NewRequest("GET", ts.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scrapeResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       http.NoBody,
+		Header:     http.Header{},
+	}
+	err = c.doPush(scrapeResp, req, ts.Client())
+	if err == nil {
+		t.Fatal("expected an error when the proxy rejects the push")
+	}
+	if !strings.Contains(err.Error(), "500") || !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
